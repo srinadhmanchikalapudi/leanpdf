@@ -1,9 +1,9 @@
 //! Toolbar, the scrolling page view, text selection, floating tools, shortcuts.
 
-use crate::util::base_name;
+use crate::util::{base_name, open_url, safe_link};
 use crate::*;
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, RichText, Sense, Stroke};
-use leanpdf_core::pdf::EditOp;
+use leanpdf_core::pdf::{EditOp, LinkTarget, PageLink};
 
 const PT: f32 = 96.0 / 72.0; // logical pixels per PDF point at 100%
 const GAP: f32 = 14.0;
@@ -87,6 +87,31 @@ fn from_pdf(rect: Rect, size: [f32; 2], rot: u8, r: Rect4) -> Rect {
         pos2(rect.left() + u1.min(u2) * rect.width(), rect.top() + v1.min(v2) * rect.height()),
         pos2(rect.left() + u1.max(u2) * rect.width(), rect.top() + v1.max(v2) * rect.height()),
     )
+}
+
+/// The link under a point (in PDF points) of a page, if its links are known. Addresses that
+/// may not be opened are treated as no link at all.
+fn link_at(links: Option<&Option<Vec<PageLink>>>, p: [f32; 2]) -> Option<&PageLink> {
+    links?.as_ref()?.iter().find(|l| {
+        let inside = p[0] >= l.rect[0] && p[0] <= l.rect[2] && p[1] >= l.rect[1] && p[1] <= l.rect[3];
+        inside && match &l.target {
+            LinkTarget::Page { .. } => true,
+            LinkTarget::Web { url } => safe_link(url),
+        }
+    })
+}
+
+/// A PDF can carry any address, so show it and ask before opening it (as Acrobat does).
+fn ask_and_open(url: &str) {
+    let yes = rfd::MessageDialog::new()
+        .set_title("Open link")
+        .set_description(format!("This link in the PDF leads to:\n\n{url}\n\nOpen it?"))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        == rfd::MessageDialogResult::Yes;
+    if yes {
+        open_url(url);
+    }
 }
 
 impl App {
@@ -296,6 +321,17 @@ impl App {
         self.remember_at = Some(Instant::now() + Duration::from_millis(900));
     }
 
+    /// Goes where a link points: the page, with the named height at the top of the window.
+    pub fn follow_link(&mut self, page: usize, top: Option<f32>) {
+        self.goto_page(page, None);
+        let Some(d) = &mut self.doc else { return };
+        // the height only maps to "down the screen" when the view is not turned
+        let (Some(y), 0, Some(size)) = (top, d.rot, d.pages.get(page)) else { return };
+        let y = y.clamp(0.0, size[1]);
+        let down = (size[1] - y) / size[1] * d.page_size(page).y;
+        d.scroll_to = Some((d.tops[page] + down - 16.0).max(0.0));
+    }
+
     // ---------- the page view ----------
 
     pub fn viewer_ui(&mut self, ui: &mut egui::Ui) {
@@ -349,6 +385,7 @@ impl App {
         let settled = doc.zoom_changed.elapsed() > Duration::from_millis(150);
         let mut acts: Vec<ViewAct> = Vec::new();
         let mut want: Vec<(usize, u32)> = Vec::new();
+        let mut want_links: Vec<usize> = Vec::new();
         let mut visible = (usize::MAX, 0usize);
 
         let out = area.show_viewport(ui, |ui, viewport| {
@@ -369,6 +406,9 @@ impl App {
                 painter.rect_filled(rect, 0.0, Color32::WHITE);
                 if let Some(t) = doc.tex.get(&i) {
                     painter.image(t.tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+                if !doc.links.contains_key(&i) {
+                    want_links.push(i);
                 }
                 let wanted = doc.wanted_width(i, ppp);
                 let ver = doc.page_ver.get(&i).copied().unwrap_or(0);
@@ -427,6 +467,16 @@ impl App {
                     ui.ctx().set_cursor_icon(if note_tool || box_tool { egui::CursorIcon::Crosshair } else { egui::CursorIcon::Text });
                 }
                 let ptr = ui.input(|inp| inp.pointer.latest_pos());
+                if resp.hovered() && !note_tool && !box_tool {
+                    let over = ptr.and_then(|pos| link_at(doc.links.get(&i), to_pdf(rect, doc.pages[i], doc.rot, pos)));
+                    if let Some(l) = over {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        resp.clone().on_hover_text_at_pointer(match &l.target {
+                            LinkTarget::Page { page, .. } => format!("Go to page {}", page + 1),
+                            LinkTarget::Web { url } => url.clone(),
+                        });
+                    }
+                }
                 let frac = |pos: Pos2| [((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0), ((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0)];
                 if box_tool {
                     if resp.drag_started_by(egui::PointerButton::Primary) {
@@ -519,6 +569,15 @@ impl App {
             });
         }
 
+        if let Some(d) = &mut self.doc {
+            for i in want_links {
+                d.links.insert(i, None);
+                let (tx, rx) = channel();
+                let _ = self.viewer.send(Cmd::Links { doc: d.id, page: i as u32, reply: tx });
+                self.jobs.push(Job::Links(rx, d.id, i));
+            }
+        }
+
         for a in acts {
             self.apply_view_act(a);
         }
@@ -584,6 +643,21 @@ impl App {
                     .filter(|a| a.page as usize == page && p[0] >= a.rect[0] - 2.0 && p[0] <= a.rect[2] + 2.0 && p[1] >= a.rect[1] - 2.0 && p[1] <= a.rect[3] + 2.0)
                     .min_by(|a, b| ((a.rect[2] - a.rect[0]) * (a.rect[3] - a.rect[1])).partial_cmp(&((b.rect[2] - b.rect[0]) * (b.rect[3] - b.rect[1]))).unwrap_or(std::cmp::Ordering::Equal))
                     .map(|a| (a.page, a.index, a.rect));
+                // a link (a table of contents entry) takes the click, unless it is on a sticky note
+                let on_note = hit.is_some_and(|(_, idx, _)| d.annots.iter().any(|a| a.page as usize == page && a.index == idx && a.kind == "note"));
+                if let Some(target) = link_at(d.links.get(&page), p).map(|l| l.target.clone()) {
+                    if !on_note && !double {
+                        d.sel = None;
+                        d.drag = None;
+                        self.seltool = None;
+                        self.comment_sel = None;
+                        match target {
+                            LinkTarget::Page { page, top } => self.follow_link(page as usize, top),
+                            LinkTarget::Web { url } => ask_and_open(&url),
+                        }
+                        return;
+                    }
+                }
                 match hit {
                     Some((pg, idx, r)) => {
                         d.flash = Some((pg as usize, r, Instant::now()));

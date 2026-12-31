@@ -75,10 +75,28 @@ pub fn terms_from_query(q: &str) -> Vec<String> {
     t.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 2).map(str::to_string).collect()
 }
 
-/// Opens a web address in the default browser (https only).
+/// Whether an address found in a PDF may be opened: web and mail addresses only, so a
+/// document cannot start a program or open a local file.
+pub fn safe_link(url: &str) -> bool {
+    let l = url.to_ascii_lowercase();
+    url.len() <= 2000 && !url.chars().any(char::is_control) && ["https://", "http://", "mailto:"].iter().any(|p| l.starts_with(p))
+}
+
+/// Opens a web or mail address with the program Windows has for it. The address is handed to
+/// Windows as it is, never through a command line, so nothing in it can run a command.
 pub fn open_url(url: &str) {
-    if url.starts_with("https://") {
-        let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    if !safe_link(url) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (verb, target) = (wide("open"), wide(url));
+        unsafe {
+            ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+        }
     }
 }
 
@@ -91,6 +109,16 @@ mod tests {
         let mut v = vec!["gamma-10.pdf", "gamma-2.pdf", "Gamma-1.pdf"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, ["Gamma-1.pdf", "gamma-2.pdf", "gamma-10.pdf"]);
+    }
+
+    #[test]
+    fn only_web_and_mail_addresses_may_be_opened() {
+        for ok in ["https://example.com/a?b=1&c=2", "HTTP://example.com", "mailto:someone@example.com"] {
+            assert!(safe_link(ok), "{ok}");
+        }
+        for bad in ["file:///C:/Windows/System32/calc.exe", "javascript:alert(1)", "C:\\Windows\\notepad.exe", "example.com", "https://a\nb"] {
+            assert!(!safe_link(bad), "{bad}");
+        }
     }
 
     #[test]

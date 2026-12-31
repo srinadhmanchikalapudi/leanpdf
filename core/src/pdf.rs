@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 static PDFIUM: OnceLock<Pdfium> = OnceLock::new();
 static INIT: Mutex<()> = Mutex::new(());
@@ -26,6 +26,32 @@ fn candidate_dirs() -> Vec<PathBuf> {
     }
     v.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("pdfium"));
     v
+}
+
+/// PDFium keeps global state and misbehaves when two threads are inside it (the viewer's worker and
+/// the folder indexer both use it), even though the wrapper locks each single call. Whoever does
+/// PDFium work holds this for the whole operation.
+static ENGINE: Mutex<()> = Mutex::new(());
+thread_local!(static HOLDS_ENGINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+pub(crate) struct EngineGuard(Option<MutexGuard<'static, ()>>);
+
+impl Drop for EngineGuard {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            HOLDS_ENGINE.set(false);
+        }
+    }
+}
+
+/// Takes the engine lock; a no-op when this thread already holds it.
+pub(crate) fn engine() -> EngineGuard {
+    if HOLDS_ENGINE.get() {
+        return EngineGuard(None);
+    }
+    let guard = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    HOLDS_ENGINE.set(true);
+    EngineGuard(Some(guard))
 }
 
 /// Loads pdfium.dll once, searching next to the exe and in the repo's `pdfium/` folder.
@@ -75,8 +101,10 @@ fn try_load(pdfium: &'static Pdfium, path: &str) -> Result<PdfDocument<'static>,
     }
     if size <= READ_WHOLE_LIMIT {
         let bytes = std::fs::read(path).map_err(|e| format!("cannot read file: {e}"))?;
+        let _engine = engine();
         pdfium.load_pdf_from_byte_vec(bytes, None).map_err(describe)
     } else {
+        let _engine = engine();
         pdfium.load_pdf_from_file(path, None).map_err(describe)
     }
 }
@@ -138,6 +166,28 @@ pub struct OutlineItem {
     pub depth: u32,
 }
 
+/// Where a link on a page leads.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub enum LinkTarget {
+    /// Another place in this document (a table of contents entry, a cross reference).
+    Page {
+        /// Zero-based.
+        page: u32,
+        /// Height on that page (PDF points from its bottom) to bring to the top, when the link says.
+        top: Option<f32>,
+    },
+    /// An address written in the PDF. It can be anything, so check it before opening it.
+    Web { url: String },
+}
+
+/// A clickable area of a page.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct PageLink {
+    /// left, bottom, right, top in PDF points.
+    pub rect: [f32; 4],
+    pub target: LinkTarget,
+}
+
 /// One match of a search inside a document: the page and the boxes (one per line) it covers.
 #[derive(Serialize, Clone, Debug)]
 pub struct FindMatch {
@@ -174,6 +224,8 @@ pub enum Cmd {
     FindRange { doc: u32, term: String, from: u32, to: u32, reply: Reply<Vec<FindMatch>> },
     /// The document's bookmarks.
     Outline { doc: u32, reply: Reply<Vec<OutlineItem>> },
+    /// The links on one page: jumps within the document and web addresses.
+    Links { doc: u32, page: u32, reply: Reply<Vec<PageLink>> },
     /// Replaces the text of a text-box comment (any pending edits are saved first).
     EditTextBox { doc: u32, page: u32, annot: u32, text: String, reply: Reply<()> },
     /// Adds a text box of the given size (left, bottom, right, top in PDF points); pending edits are saved first.
@@ -245,6 +297,7 @@ fn worker(rx: Receiver<Cmd>) {
                     continue;
                 }
             };
+            let _engine = engine();
             match cmd {
                 Cmd::Open { path, reply } => {
                     let from_file = std::fs::metadata(&path).map(|m| m.len() > READ_WHOLE_LIMIT).unwrap_or(false);
@@ -275,6 +328,9 @@ fn worker(rx: Receiver<Cmd>) {
                 Cmd::AddTextBox { doc, page, rect, text, author, reply } => {
                     let r = rewrite_file(pdfium, &mut docs, doc, |bytes, now| crate::textbox::add_text_box(bytes, page, rect, &text, &author, now));
                     let _ = reply.send(r);
+                }
+                Cmd::Links { doc, page, reply } => {
+                    let _ = reply.send(with_doc(&docs, doc, |o| Ok(page_links(&o.doc, page))));
                 }
                 Cmd::Outline { doc, reply } => {
                     let _ = reply.send(with_doc(&docs, doc, |o| Ok(outline(&o.doc))));
@@ -526,6 +582,7 @@ fn fail(cmd: Cmd, err: String) {
         Cmd::Find { reply, .. } => drop(reply.send(Err(err))),
         Cmd::FindRange { reply, .. } => drop(reply.send(Err(err))),
         Cmd::Outline { reply, .. } => drop(reply.send(Err(err))),
+        Cmd::Links { reply, .. } => drop(reply.send(Err(err))),
         Cmd::EditTextBox { reply, .. } => drop(reply.send(Err(err))),
         Cmd::AddTextBox { reply, .. } => drop(reply.send(Err(err))),
         Cmd::Select { reply, .. } => drop(reply.send(Err(err))),
@@ -709,6 +766,53 @@ fn find_range(doc: &PdfDocument<'static>, term: &str, from: u32, to: u32) -> Vec
     out
 }
 
+/// Where a destination points: the page, and the height on it if the destination names one.
+fn destination_target(dest: &PdfDestination<'_>) -> Option<(u32, Option<f32>)> {
+    use PdfDestinationViewSettings::*;
+    let page = dest.page_index().ok()? as u32;
+    let top = match dest.view_settings() {
+        Ok(SpecificCoordinatesAndZoom(_, y, _)) => y,
+        Ok(FitPageHorizontallyToWindow(y)) | Ok(FitBoundsHorizontallyToWindow(y)) => y,
+        Ok(FitPageToRectangle(r)) => Some(r.top()),
+        _ => None,
+    };
+    Some((page, top.map(|p| p.value)))
+}
+
+fn page_links(doc: &PdfDocument<'static>, index: u32) -> Vec<PageLink> {
+    let mut out: Vec<PageLink> = Vec::new();
+    let Ok(page) = doc.pages().get(index as i32) else { return out };
+    for link in page.links().iter() {
+        let Ok(b) = link.rect() else { continue };
+        // a link holds its destination directly or through a "go to" action
+        let jump = link.destination().as_ref().and_then(destination_target).or_else(|| {
+            let action = link.action()?;
+            let local = action.as_local_destination_action()?;
+            local.destination().ok().as_ref().and_then(destination_target)
+        });
+        let target = match jump {
+            Some((page, top)) => LinkTarget::Page { page, top },
+            None => {
+                let Some(mut url) = link.action().and_then(|a| a.as_uri_action().and_then(|u| u.uri().ok())) else { continue };
+                url.truncate(url.trim_end_matches('\0').len());
+                if url.to_ascii_lowercase().starts_with("www.") {
+                    url.insert_str(0, "https://");
+                }
+                LinkTarget::Web { url }
+            }
+        };
+        let found = PageLink { rect: [b.left().value, b.bottom().value, b.right().value, b.top().value], target };
+        // PDFium's enumeration can report one link more than once
+        if !out.contains(&found) {
+            out.push(found);
+        }
+        if out.len() >= 2000 {
+            break;
+        }
+    }
+    out
+}
+
 fn outline(doc: &PdfDocument<'static>) -> Vec<OutlineItem> {
     fn walk(first: Option<PdfBookmark<'_>>, depth: u32, out: &mut Vec<OutlineItem>) {
         let mut cur = first;
@@ -762,6 +866,7 @@ fn page_texts(doc: &PdfDocument<'static>, from: u32, to: u32) -> Vec<(u32, Strin
 
 /// Plain text of one page (used by the indexer).
 pub fn page_text(doc: &PdfDocument<'_>, index: i32) -> Option<String> {
+    let _engine = engine();
     let page = doc.pages().get(index).ok()?;
     let text = page.text().ok()?;
     Some(text.all())

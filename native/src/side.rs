@@ -420,6 +420,7 @@ impl App {
                     thumb_inflight: HashSet::new(),
                     thumb_seen_page: usize::MAX,
                     box_drag: None,
+                    links: HashMap::new(),
                     find: crate::find::FindState::default(),
                 };
                 d.layout();

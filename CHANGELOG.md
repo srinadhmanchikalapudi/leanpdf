@@ -2,6 +2,11 @@
 
 Each version's notes are shown inside the app (after an update, and in the update bar) and become the GitHub release notes. Add a `## x.y.z` section before publishing a version.
 
+## 0.5.1
+
+- **Table of contents entries work.** Clicking an entry (or a cross-reference) on a page now jumps to that place, as in Acrobat. The mouse shows a hand over it, with the page it leads to.
+- **Web links work.** Pointing at a web or e-mail link shows its address; clicking it asks first, then opens it in your browser or mail program. Other kinds of address (files, programs, scripts) are ignored.
+
 ## 0.5.0
 
 - **Find in this document** (Ctrl+F). Every match is highlighted on the pages; Enter or F3 goes to the next one and Shift+Enter to the previous one, with a count such as "3 of 17".

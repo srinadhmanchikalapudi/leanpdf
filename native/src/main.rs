@@ -53,7 +53,7 @@ fn spawn_idle_trimmer() {}
 use eframe::egui;
 use leanpdf_core::edit::Selection;
 use leanpdf_core::index::{self, FileEntry, FileHits, IndexEvent, Indexer, Summary};
-use leanpdf_core::pdf::{self, Annot, Cmd, DocInfo, FindMatch, OutlineItem};
+use leanpdf_core::pdf::{self, Annot, Cmd, DocInfo, FindMatch, OutlineItem, PageLink};
 use leanpdf_core::settings::{self, Settings};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -122,6 +122,8 @@ pub struct Doc {
     /// Quarter turns clockwise the view is turned by (the file is not changed).
     pub rot: u8,
     pub outline: Option<Vec<OutlineItem>>,
+    /// The links of the pages looked at so far; `None` while a page's links are being read.
+    pub links: HashMap<usize, Option<Vec<PageLink>>>,
     pub outline_asked: bool,
     pub thumbs: HashMap<usize, egui::TextureHandle>,
     pub thumb_inflight: HashSet<usize>,
@@ -177,6 +179,7 @@ pub enum Job {
     Search(Receiver<Result<Vec<FileHits>, String>>, u64),
     FindRange(Receiver<Result<Vec<FindMatch>, String>>, u32, u64),
     Outline(Receiver<Result<Vec<OutlineItem>, String>>, u32),
+    Links(Receiver<Result<Vec<PageLink>, String>>, u32, usize),
 }
 
 pub struct App {
@@ -509,6 +512,15 @@ impl App {
                 Job::FindRange(rx, doc, seq) => match rx.try_recv() {
                     Ok(res) => self.finish_find_range(res, doc, seq),
                     Err(std::sync::mpsc::TryRecvError::Empty) => self.jobs.push(Job::FindRange(rx, doc, seq)),
+                    Err(_) => {}
+                },
+                Job::Links(rx, doc, page) => match rx.try_recv() {
+                    Ok(res) => {
+                        if let Some(d) = self.doc_mut(doc) {
+                            d.links.insert(page, Some(res.unwrap_or_default()));
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => self.jobs.push(Job::Links(rx, doc, page)),
                     Err(_) => {}
                 },
                 Job::Outline(rx, doc) => match rx.try_recv() {

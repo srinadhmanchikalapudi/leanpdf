@@ -5,7 +5,7 @@
 //! to (file, page) without a lookup column. Files are re-indexed only when their
 //! size or modified time changes.
 
-use crate::pdf::{load_document, page_text, pdfium};
+use crate::pdf::{engine, load_document, page_text, pdfium};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -263,7 +263,12 @@ fn scan(emit: &Emit, db: &Path, folder: &str, retry_errors: bool, cancel: &Atomi
             }
             let (status, pages, note) = match load_document(pdfium, path) {
                 Ok(doc) => {
-                    let (s, p) = index_file(&mut conn, *id, &doc, &alive)?;
+                    let indexed = index_file(&mut conn, *id, &doc, &alive);
+                    {
+                        let _engine = engine(); // closing a document is PDFium work too
+                        drop(doc);
+                    }
+                    let (s, p) = indexed?;
                     (s, p, None)
                 }
                 Err(reason) => ("error".to_string(), 0, Some(reason)),
@@ -297,7 +302,10 @@ fn index_file(
     doc: &pdfium_render::prelude::PdfDocument<'_>,
     alive: &dyn Fn() -> bool,
 ) -> Result<(String, u32), String> {
-    let pages = doc.pages().len();
+    let pages = {
+        let _engine = engine();
+        doc.pages().len()
+    };
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     delete_pages(&tx, id)?;
     let mut any = false;

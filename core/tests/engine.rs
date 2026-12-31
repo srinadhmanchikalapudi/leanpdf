@@ -222,3 +222,21 @@ fn a_text_box_can_be_added_to_a_page_that_already_has_annotations() {
     let list = ask(&tx, |reply| Cmd::Annots { doc: info.id, from: 0, to: 1, reply }).unwrap();
     assert_eq!(list.iter().filter(|a| a.kind == "text box").count(), 2, "the old text box is still there");
 }
+
+#[test]
+fn contents_links_lead_to_their_pages() {
+    let tx = pdf::spawn_worker();
+    let info = open(&tx, &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("links.pdf"));
+    let mut links = ask(&tx, |reply| Cmd::Links { doc: info.id, page: 0, reply }).unwrap();
+    links.sort_by(|a, b| b.rect[3].total_cmp(&a.rect[3]));
+    let targets: Vec<_> = links.iter().map(|l| l.target.clone()).collect();
+    // a direct destination, a "go to" action, a named destination, then the web address
+    use pdf::LinkTarget::{Page, Web};
+    assert_eq!(
+        targets,
+        vec![Page { page: 1, top: Some(520.0) }, Page { page: 2, top: None }, Page { page: 2, top: Some(400.0) }, Web { url: "https://example.com/".into() }]
+    );
+    assert_eq!(links[0].rect, [70.0, 655.0, 200.0, 675.0]);
+    let none = ask(&tx, |reply| Cmd::Links { doc: info.id, page: 1, reply }).unwrap();
+    assert!(none.is_empty());
+}
